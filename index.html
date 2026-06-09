@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+  <title>지하철 승하차 지도</title>
+
+  <style>
+    html, body { width: 100%; height: 100%; margin: 0; font-family: Arial, sans-serif; }
+    #map { width: 100%; height: 100vh; }
+
+    #controlPanel {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      width: 260px;
+      max-height: 90vh;
+      overflow-y: auto;
+      background: white;
+      border: 2px solid #111;
+      z-index: 10;
+      padding: 10px;
+      box-shadow: 2px 2px 6px rgba(0,0,0,0.35);
+      font-size: 13px;
+    }
+
+    .panel-title { font-weight: bold; font-size: 16px; margin-bottom: 8px; }
+    .line-group { border-top: 1px solid #ddd; padding: 6px 0; }
+    .line-header { font-weight: bold; cursor: pointer; margin-bottom: 4px; }
+    .station-list { margin-left: 18px; display: none; }
+    .station-item { display: block; margin: 3px 0; font-size: 12px; }
+
+    .station-box {
+      background: #fff200;
+      border: 2px solid #111;
+      padding: 6px 8px;
+      font-size: 13px;
+      font-weight: bold;
+      line-height: 1.35;
+      white-space: nowrap;
+      box-shadow: 2px 2px 4px rgba(0,0,0,0.35);
+    }
+
+    .station-title { font-size: 14px; margin-bottom: 4px; }
+    .line-name { margin-top: 4px; color: #0033cc; }
+  </style>
+</head>
+
+<body>
+  <div id="controlPanel">
+    <div class="panel-title">노선 / 역 선택</div>
+    <button id="checkAll">전체 선택</button>
+    <button id="uncheckAll">전체 해제</button>
+    <div id="lineControls"></div>
+  </div>
+
+  <div id="map"></div>
+
+  <script src="https://dapi.kakao.com/v2/maps/sdk.js?appkey=e20cff92c58427130124c1da5daeecc3&libraries=services&autoload=false"></script>
+
+  <script>
+    kakao.maps.load(function () {
+      const map = new kakao.maps.Map(document.getElementById('map'), {
+        center: new kakao.maps.LatLng(37.484201, 126.929715),
+        level: 5
+      });
+
+      const overlays = [];
+      const stationData = [];
+      const selectedLines = {};
+      const selectedStations = {};
+
+      function getOffsetStep() {
+        const level = map.getLevel();
+
+        if (level <= 2) return 0.0006;
+        if (level <= 3) return 0.001;
+        if (level <= 4) return 0.002;
+        if (level <= 5) return 0.0035;
+        return 0.005;
+      }
+
+      function updateOverlayVisibility() {
+        const zoomLevel = map.getLevel();
+        const offsetStep = getOffsetStep();
+
+        overlays.forEach(item => {
+          const stationKey = item.station + "|" + item.line;
+
+          if (zoomLevel > 6 || !selectedLines[item.line] || !selectedStations[stationKey]) {
+            item.overlay.setMap(null);
+            return;
+          }
+
+          const sameStationItems = overlays.filter(o => o.station === item.station);
+          const sameStationIndex = sameStationItems.findIndex(o => o.line === item.line);
+          const centerOffset = (sameStationItems.length - 1) / 2;
+          const lngOffset = (sameStationIndex - centerOffset) * offsetStep;
+
+          const lineOffsetMap = {
+            "1호선": -0.0020,
+            "2호선":  0.0020,
+            "3호선": -0.0016,
+            "4호선":  0.0016,
+            "5호선": -0.0012,
+            "6호선":  0.0012,
+            "7호선": -0.0008,
+            "8호선":  0.0008,
+            "9호선": -0.0004,
+            "신분당선": 0.0004
+          };
+
+          const latOffset = lineOffsetMap[item.line] || 0;
+
+          item.overlay.setPosition(
+            new kakao.maps.LatLng(
+              item.lat + latOffset,
+              item.lng + lngOffset
+            )
+          );
+
+          item.overlay.setMap(map);
+        });
+      }
+
+      fetch("data/subway_all_latest.csv")
+        .then(response => response.arrayBuffer())
+        .then(buffer => {
+          const csvText = new TextDecoder("utf-8").decode(buffer)
+            .replace(/^\uFEFF/, "")
+            .replace(/\r\n/g, "\n")
+            .replace(/\r/g, "\n");
+
+          const results = Papa.parse(csvText, {
+            header: true,
+            skipEmptyLines: true
+          });
+
+          const stationStats = {};
+
+          results.data.forEach(row => {
+            const line = row["노선명"];
+            const station = row["역명"];
+            const ride = Number(row["승차총승객수"]);
+            const alight = Number(row["하차총승객수"]);
+
+            if (!line || !station) return;
+
+            const key = station + "|" + line;
+
+            if (!stationStats[key]) {
+              stationStats[key] = {
+                station,
+                line,
+                rideTotal: 0,
+                alightTotal: 0,
+                days: new Set()
+              };
+            }
+
+            stationStats[key].rideTotal += ride;
+            stationStats[key].alightTotal += alight;
+            stationStats[key].days.add(row["사용일자"]);
+          });
+
+          fetch("data/station_coords.csv")
+            .then(res => res.text())
+            .then(coordText => {
+              Papa.parse(coordText, {
+                header: true,
+                skipEmptyLines: true,
+                complete: function(coordResults) {
+                  const coordMap = {};
+
+                  coordResults.data.forEach(row => {
+                    coordMap[row.station] = {
+                      lat: Number(row.lat),
+                      lng: Number(row.lng)
+                    };
+                  });
+
+                  Object.values(stationStats).forEach(stat => {
+                    const coord = coordMap[stat.station];
+                    if (!coord) return;
+
+                    const days = stat.days.size;
+                    const avgRide = Math.round(stat.rideTotal / days);
+                    const avgAlight = Math.round(stat.alightTotal / days);
+
+                    const content = `
+                      <div class="station-box">
+                        <div class="station-title">${stat.station}역</div>
+                        <div class="line-name">${stat.line}</div>
+                        <div>승차: ${avgRide.toLocaleString()}명</div>
+                        <div>하차: ${avgAlight.toLocaleString()}명</div>
+                      </div>
+                    `;
+
+                    const overlay = new kakao.maps.CustomOverlay({
+                      position: new kakao.maps.LatLng(coord.lat, coord.lng),
+                      content: content,
+                      yAnchor: 1.2
+                    });
+
+                    overlays.push({
+                      overlay,
+                      station: stat.station,
+                      line: stat.line,
+                      lat: coord.lat,
+                      lng: coord.lng
+                    });
+
+                    stationData.push(stat);
+                    selectedLines[stat.line] = true;
+                    selectedStations[stat.station + "|" + stat.line] = true;
+                  });
+
+                  createControls();
+                  updateOverlayVisibility();
+                }
+              });
+            });
+        });
+
+      function createControls() {
+        const lineControls = document.getElementById("lineControls");
+        const lineGroups = {};
+
+        stationData.forEach(stat => {
+          if (!lineGroups[stat.line]) lineGroups[stat.line] = [];
+          lineGroups[stat.line].push(stat);
+        });
+
+        Object.keys(lineGroups).sort().forEach(line => {
+          const group = document.createElement("div");
+          group.className = "line-group";
+
+          const header = document.createElement("div");
+          header.className = "line-header";
+
+          const lineCheckbox = document.createElement("input");
+          lineCheckbox.type = "checkbox";
+          lineCheckbox.checked = true;
+
+          const lineLabel = document.createElement("span");
+          lineLabel.textContent = " " + line + " ▼";
+
+          header.appendChild(lineCheckbox);
+          header.appendChild(lineLabel);
+
+          const stationList = document.createElement("div");
+          stationList.className = "station-list";
+
+          lineGroups[line].sort((a, b) => a.station.localeCompare(b.station, "ko"))
+            .forEach(stat => {
+              const stationKey = stat.station + "|" + stat.line;
+
+              const label = document.createElement("label");
+              label.className = "station-item";
+
+              const stationCheckbox = document.createElement("input");
+              stationCheckbox.type = "checkbox";
+              stationCheckbox.checked = true;
+
+              stationCheckbox.addEventListener("change", function () {
+                selectedStations[stationKey] = stationCheckbox.checked;
+                updateOverlayVisibility();
+              });
+
+              label.appendChild(stationCheckbox);
+              label.appendChild(document.createTextNode(" " + stat.station + "역"));
+              stationList.appendChild(label);
+            });
+
+          lineCheckbox.addEventListener("change", function () {
+            selectedLines[line] = lineCheckbox.checked;
+
+            stationList.querySelectorAll("input").forEach(chk => {
+              chk.checked = lineCheckbox.checked;
+            });
+
+            lineGroups[line].forEach(stat => {
+              selectedStations[stat.station + "|" + stat.line] = lineCheckbox.checked;
+            });
+
+            updateOverlayVisibility();
+          });
+
+          header.addEventListener("click", function (e) {
+            if (e.target.tagName.toLowerCase() === "input") return;
+            stationList.style.display = stationList.style.display === "none" ? "block" : "none";
+          });
+
+          group.appendChild(header);
+          group.appendChild(stationList);
+          lineControls.appendChild(group);
+        });
+
+        document.getElementById("checkAll").addEventListener("click", function () {
+          document.querySelectorAll("#controlPanel input").forEach(chk => chk.checked = true);
+          Object.keys(selectedLines).forEach(line => selectedLines[line] = true);
+          Object.keys(selectedStations).forEach(key => selectedStations[key] = true);
+          updateOverlayVisibility();
+        });
+
+        document.getElementById("uncheckAll").addEventListener("click", function () {
+          document.querySelectorAll("#controlPanel input").forEach(chk => chk.checked = false);
+          Object.keys(selectedLines).forEach(line => selectedLines[line] = false);
+          Object.keys(selectedStations).forEach(key => selectedStations[key] = false);
+          updateOverlayVisibility();
+        });
+      }
+
+      kakao.maps.event.addListener(map, "zoom_changed", function () {
+        updateOverlayVisibility();
+      });
+    });
+  </script>
+</body>
+</html>
